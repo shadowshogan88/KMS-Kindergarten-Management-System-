@@ -51,8 +51,6 @@ const makePagination = (items, searchParams) => {
 
 const safeUpper = value => String(value || '').trim().toUpperCase();
 const safeLower = value => String(value || '').trim().toLowerCase();
-const randomDigits = length => Array.from({ length }, () => Math.floor(Math.random() * 10)).join('');
-
 const jsonRequest = async (path, { method = 'GET', body, headers } = {}, retried = false) => {
   const token = authStorage.getAccess();
   const res = await fetch(`${getApiBaseUrl()}${path}`, {
@@ -452,16 +450,6 @@ const parseMarksInput = value => {
   };
 };
 
-const generateStudentUsername = async firstName => {
-  const allUsers = await fetchAllPages('/users/');
-  const yy = new Date().getFullYear().toString().slice(-2);
-  let username = '';
-  do {
-    username = `sid${yy}${randomDigits(5)}`;
-  } while (allUsers.some(user => String(user.username) === username));
-  return username;
-};
-
 const handleSpecialJson = async (path, options) => {
   const method = String(options?.method || 'GET').toUpperCase();
   const body = options?.body;
@@ -533,43 +521,6 @@ const handleSpecialJson = async (path, options) => {
 
   if (method === 'GET' && pathname === '/marks/sample-excel/') {
     throw new Error('Excel sample download is not available in the simplified backend yet.');
-  }
-
-  if (method === 'POST' && pathname === '/students/') {
-    const payloadBody = body || {};
-    const generatedUsername = payloadBody.username || (await generateStudentUsername(payloadBody.first_name));
-    const generatedPassword = payloadBody.password || `Stu${randomDigits(6)}`;
-    const user = await jsonRequest('/users/', {
-      method: 'POST',
-      body: {
-        username: generatedUsername,
-        password: generatedPassword,
-        email: payloadBody.email || '',
-        first_name: payloadBody.first_name || '',
-        last_name: payloadBody.last_name || '',
-        phone: payloadBody.phone || '',
-        role: 'STUDENT',
-        is_active: true,
-        must_change_password: true,
-      },
-    });
-    const student = await jsonRequest('/students/', {
-      method: 'POST',
-      body: {
-        ...payloadBody,
-        user: user.id,
-        create_user: undefined,
-        username: undefined,
-        password: undefined,
-      },
-    });
-    return {
-      ...student,
-      generated_username: generatedUsername,
-      generated_password: generatedPassword,
-      user_username: generatedUsername,
-      user_email: payloadBody.email || '',
-    };
   }
 
   if (method === 'POST' && /^\/students\/\d+\/change-roll\/$/.test(pathname)) {

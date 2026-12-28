@@ -3,6 +3,7 @@ import os
 import shutil
 
 from django.contrib.auth import get_user_model
+from django.core import mail
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from django.utils import timezone
@@ -24,6 +25,10 @@ from routines.models import AcademicClassRoutine
 User = get_user_model()
 
 
+@override_settings(
+    EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+    EMAIL_FAIL_SILENTLY=False,
+)
 class ApiSmokeTests(APITestCase):
     def setUp(self):
         self.admin = User.objects.create_user(username="admin", password="admin1234", role="ADMIN", is_staff=True)
@@ -160,6 +165,7 @@ class ApiSmokeTests(APITestCase):
         self.assertEqual(res.status_code, 403)
 
     def test_student_can_auto_create_student_user(self):
+        mail.outbox = []
         res = self.client.post("/api/v1/auth/token/", {"username": "admin", "password": "admin1234"}, format="json")
         self.assertEqual(res.status_code, 200)
         access = res.data["access"]
@@ -194,6 +200,9 @@ class ApiSmokeTests(APITestCase):
         self.assertEqual(len(username), 10)  # sid + YY + 5 digits
         self.assertTrue(username[-5:].isdigit())
         self.assertTrue(password)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("Student Portal Login Details", mail.outbox[0].subject)
+        self.assertEqual(mail.outbox[0].to, ["rafi.student@example.com"])
 
         login = self.client.post("/api/v1/auth/token/", {"username": username, "password": password}, format="json")
         self.assertEqual(login.status_code, 200)
@@ -208,6 +217,9 @@ class ApiSmokeTests(APITestCase):
         # Change password without current password.
         changed = self.client.post("/api/v1/auth/change-password/", {"new_password": "NewStrongPass123!"}, format="json")
         self.assertEqual(changed.status_code, 200)
+        self.assertEqual(len(mail.outbox), 2)
+        self.assertIn("Password Changed", mail.outbox[1].subject)
+        self.assertEqual(mail.outbox[1].to, ["rafi.student@example.com"])
         me2 = self.client.get("/api/v1/auth/me/")
         self.assertEqual(me2.status_code, 200)
         self.assertFalse(me2.data.get("must_change_password"))
@@ -579,6 +591,7 @@ class ApiSmokeTests(APITestCase):
         self.assertGreaterEqual(len(listing.data["results"]), 1)
 
     def test_subject_teacher_can_auto_create_teacher_user(self):
+        mail.outbox = []
         res = self.client.post("/api/v1/auth/token/", {"username": "admin", "password": "admin1234"}, format="json")
         self.assertEqual(res.status_code, 200)
         access = res.data["access"]
@@ -594,6 +607,9 @@ class ApiSmokeTests(APITestCase):
         self.assertTrue(created.data.get("user"))
         self.assertTrue(created.data.get("generated_username"))
         self.assertTrue(created.data.get("generated_password"))
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("Teacher Portal Login Details", mail.outbox[0].subject)
+        self.assertEqual(mail.outbox[0].to, ["asha@example.com"])
 
         username = created.data["generated_username"]
         password = created.data["generated_password"]

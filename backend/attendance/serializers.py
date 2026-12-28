@@ -34,6 +34,7 @@ class AcademicAttendanceRecordSerializer(serializers.ModelSerializer):
             "marked_at",
         )
         read_only_fields = ("marked_at",)
+        validators = []
 
     def get_student_name(self, obj):
         return f"{obj.student.first_name} {obj.student.last_name}".strip()

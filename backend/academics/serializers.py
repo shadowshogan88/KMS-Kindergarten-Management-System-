@@ -3,6 +3,9 @@ import datetime
 from django.utils.crypto import get_random_string
 from rest_framework import serializers
 
+from users.models import PortalRole
+
+from .emails import send_teacher_credentials_email
 from .models import ClassTeacher, Department, Designation, Room, SchoolClass, Section, Subject, SubjectTeacher
 
 
@@ -185,6 +188,25 @@ class SubjectTeacherSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"email": "Email is required when creating a teacher login."})
         return attrs
 
+    def _assign_teacher_portal_role(self, user) -> None:
+        if not user:
+            return
+        if getattr(user, "portal_role_id", None):
+            return
+        if getattr(user, "role", None) != "TEACHER":
+            return
+
+        role = (
+            PortalRole.objects.filter(is_active=True, name__iexact="Teachers").first()
+            or PortalRole.objects.filter(is_active=True, name__iexact="Teacher").first()
+            or PortalRole.objects.filter(is_active=True, name__iexact="TEACHER").first()
+        )
+        if not role:
+            return
+
+        user.portal_role = role
+        user.save(update_fields=["portal_role"])
+
     def _generate_teacher_username(self, UserModel):
         yy = str(datetime.date.today().year)[-2:]
         for _ in range(80):
@@ -231,11 +253,14 @@ class SubjectTeacherSerializer(serializers.ModelSerializer):
             role="TEACHER",
             phone=teacher.phone,
         )
+        self._assign_teacher_portal_role(user)
         user.must_change_password = True
         user.save(update_fields=["must_change_password"])
 
         teacher.user = user
         teacher.save(update_fields=["user", "name", "phone", "updated_at"])
+
+        send_teacher_credentials_email(teacher=teacher, username=username, password=password)
 
         # Expose generated credentials ONLY in the create response.
         self._generated_username = username

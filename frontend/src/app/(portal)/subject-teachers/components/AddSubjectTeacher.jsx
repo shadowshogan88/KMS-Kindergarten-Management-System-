@@ -194,6 +194,7 @@ const AddSubjectTeacher = ({ subjectTeacher, onCreated, onUpdated, onRefresh }) 
                       Copy
                     </button>
                   </div>
+                  {values.email ? <div className="text-xs text-default-600">A login email was sent to {values.email.trim()}.</div> : null}
                   <div className="text-xs text-default-600">Please save these credentials now. For security, they will not be shown again.</div>
                 </div>
               </div>

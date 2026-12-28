@@ -11,6 +11,7 @@ from rest_framework.response import Response
 from .models import PortalRole, PortalRolePermission
 from .rbac_permissions import HasPortalPermission
 from .rbac_utils import user_has_portal_permission
+from .emails import send_password_changed_email
 from .serializers import MeSerializer, PortalRolePermissionSerializer, PortalRoleSerializer, UserAdminSerializer
 from .permissions import IsAdmin
 
@@ -57,6 +58,7 @@ def change_password(request):
     user.set_password(new_password)
     user.must_change_password = False
     user.save(update_fields=["password", "must_change_password"])
+    send_password_changed_email(user=user)
     return Response({"detail": "Password updated successfully."})
 
 
