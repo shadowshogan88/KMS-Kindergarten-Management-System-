@@ -1007,12 +1007,6 @@ class FeeInvoiceSerializer(serializers.ModelSerializer):
         return f"{obj.student.first_name} {obj.student.last_name}".strip()
 
     def get_classroom_name(self, obj):
-        if obj.fee_head_id and obj.fee_head.classroom_id:
-            return obj.fee_head.classroom.name
-        enrollments = obj.student.enrollments.all()
-        enrollment = next(iter(enrollments), None)
-        if enrollment:
-            return enrollment.classroom.name
         if obj.student.school_class_id:
             return obj.student.school_class.name
         return ""
@@ -1023,6 +1017,29 @@ class FeeInvoiceSerializer(serializers.ModelSerializer):
         discount = attrs.get("discount", getattr(self.instance, "discount", 0))
         if amount is not None and discount > amount:
             raise serializers.ValidationError({"discount": "Discount cannot exceed the invoice amount."})
+        discount_reason = attrs.get("discount_reason", getattr(self.instance, "discount_reason", ""))
+        if discount > 0 and not (discount_reason or "").strip():
+            raise serializers.ValidationError(
+                {"discount_reason": "A reason is required when applying a discount."}
+            )
+        return attrs
+
+
+class FeeInvoiceDiscountSerializer(serializers.Serializer):
+    discount = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=0)
+    discount_reason = serializers.CharField(required=False, allow_blank=True, default="")
+    discount_approved_by = serializers.CharField(required=False, allow_blank=True, default="")
+
+    def validate(self, attrs):
+        invoice = self.context["invoice"]
+        if attrs["discount"] > invoice.amount:
+            raise serializers.ValidationError({"discount": "Discount cannot exceed the invoice amount."})
+        attrs["discount_reason"] = attrs["discount_reason"].strip()
+        if attrs["discount"] > 0 and not attrs["discount_reason"]:
+            raise serializers.ValidationError(
+                {"discount_reason": "A reason is required when applying a discount."}
+            )
+        attrs["discount_approved_by"] = attrs["discount_approved_by"].strip()
         return attrs
 
 
@@ -1038,21 +1055,91 @@ class FeePaymentSerializer(serializers.ModelSerializer):
         return invoice
 
 
+class FeePaymentBulkCollectItemSerializer(serializers.Serializer):
+    invoice_id = serializers.PrimaryKeyRelatedField(queryset=FeeInvoice.objects.all())
+    pay_amount = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=0.01)
+    discount = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        min_value=0,
+        required=False,
+    )
+    discount_reason = serializers.CharField(max_length=255, required=False, allow_blank=True)
+    discount_approved_by = serializers.CharField(max_length=150, required=False, allow_blank=True)
+
+
+class FeePaymentBulkCollectSerializer(serializers.Serializer):
+    student = serializers.PrimaryKeyRelatedField(queryset=Student.objects.all())
+    payment_method = serializers.ChoiceField(choices=FeePayment.PAYMENT_METHOD_CHOICES)
+    payment_date = serializers.DateField()
+    reference_no = serializers.CharField(max_length=120, required=False, allow_blank=True, default="")
+    note = serializers.CharField(required=False, allow_blank=True, default="")
+    items = serializers.ListField(
+        child=FeePaymentBulkCollectItemSerializer(),
+        allow_empty=False,
+    )
+
+    def validate_items(self, items):
+        invoice_ids = [item["invoice_id"].id for item in items]
+        if len(invoice_ids) != len(set(invoice_ids)):
+            raise serializers.ValidationError("An invoice may only appear once in a collection.")
+        return items
+
+
 class FeeInvoiceBulkGenerateSerializer(serializers.Serializer):
-    classroom = serializers.PrimaryKeyRelatedField(queryset=Classroom.objects.all())
-    fee_head = serializers.PrimaryKeyRelatedField(queryset=FeeHead.objects.all())
-    title = serializers.CharField(max_length=200)
+    classroom = serializers.PrimaryKeyRelatedField(
+        queryset=SchoolClass.objects.all(),
+        required=False,
+        allow_null=True,
+    )
+    fee_head = serializers.PrimaryKeyRelatedField(queryset=FeeHead.objects.all(), required=False)
+    fee_heads = serializers.ListField(
+        child=serializers.PrimaryKeyRelatedField(queryset=FeeHead.objects.all()),
+        required=False,
+        allow_empty=False,
+    )
+    title = serializers.CharField(max_length=200, required=False, allow_blank=True)
     due_date = serializers.DateField()
     amount = serializers.DecimalField(
         max_digits=10,
         decimal_places=2,
         min_value=0,
+        required=False,
     )
+    academic_session = serializers.CharField(max_length=50, required=False, allow_blank=True, default="")
 
     def validate(self, attrs):
-        fee_head = attrs["fee_head"]
-        if fee_head.classroom_id and fee_head.classroom_id != attrs["classroom"].id:
+        fee_head = attrs.get("fee_head")
+        fee_heads = attrs.get("fee_heads")
+        if (fee_head is None) == (fee_heads is None):
             raise serializers.ValidationError(
-                {"fee_head": "This fee head is assigned to a different classroom."}
+                {"fee_heads": "Provide either fee_head or fee_heads, but not both."}
             )
+
+        classroom = attrs.get("classroom")
+        if fee_head is not None:
+            if classroom is None:
+                raise serializers.ValidationError({"classroom": "This field is required for a single fee head."})
+            if not attrs.get("title", "").strip():
+                raise serializers.ValidationError({"title": "This field is required for a single fee head."})
+            if "amount" not in attrs:
+                raise serializers.ValidationError({"amount": "This field is required for a single fee head."})
+            if fee_head.classroom_id and fee_head.classroom_id != classroom.id:
+                raise serializers.ValidationError(
+                    {"fee_head": "This fee head is assigned to a different classroom."}
+                )
+        else:
+            head_ids = [head.id for head in fee_heads]
+            if len(head_ids) != len(set(head_ids)):
+                raise serializers.ValidationError({"fee_heads": "Fee heads must not contain duplicates."})
+            if classroom is not None:
+                mismatched_heads = [
+                    head.name
+                    for head in fee_heads
+                    if head.classroom_id and head.classroom_id != classroom.id
+                ]
+                if mismatched_heads:
+                    raise serializers.ValidationError(
+                        {"fee_heads": "A selected fee head is assigned to a different classroom."}
+                    )
         return attrs

@@ -100,7 +100,9 @@ from .serializers import (
     ExamTypeSerializer,
     FeeHeadSerializer,
     FeeInvoiceBulkGenerateSerializer,
+    FeeInvoiceDiscountSerializer,
     FeeInvoiceSerializer,
+    FeePaymentBulkCollectSerializer,
     FeePaymentSerializer,
     FinanceTransactionSerializer,
     GradeScaleSerializer,
@@ -3569,6 +3571,19 @@ class FeeHeadViewSet(StandardModelViewSet):
     queryset = FeeHead.objects.select_related("classroom").all()
     serializer_class = FeeHeadSerializer
 
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        frequency = (self.request.query_params.get("frequency") or "").strip()
+        if frequency:
+            queryset = queryset.filter(frequency=frequency)
+
+        classroom_id = (self.request.query_params.get("classroom") or "").strip()
+        if classroom_id.lower() in {"null", "none"}:
+            queryset = queryset.filter(classroom__isnull=True)
+        elif classroom_id.isdigit():
+            queryset = queryset.filter(classroom_id=int(classroom_id))
+        return queryset
+
     def perform_create(self, serializer):
         _ensure_teacher_write_allowed(self.request, resource_label="fee heads")
         serializer.save()
@@ -3587,8 +3602,7 @@ class FeeInvoiceViewSet(StandardModelViewSet):
         "student",
         "student__school_class",
         "fee_head",
-        "fee_head__classroom",
-    ).prefetch_related("student__enrollments__classroom")
+    )
     serializer_class = FeeInvoiceSerializer
 
     def get_queryset(self):
@@ -3603,10 +3617,7 @@ class FeeInvoiceViewSet(StandardModelViewSet):
 
         classroom_id = (self.request.query_params.get("classroom") or "").strip()
         if classroom_id.isdigit():
-            queryset = queryset.filter(
-                Q(student__enrollments__classroom_id=int(classroom_id))
-                | Q(fee_head__classroom_id=int(classroom_id))
-            ).distinct()
+            queryset = queryset.filter(student__school_class_id=int(classroom_id))
 
         search = (self.request.query_params.get("q") or "").strip()
         if search:
@@ -3629,29 +3640,70 @@ class FeeInvoiceViewSet(StandardModelViewSet):
         input_serializer.is_valid(raise_exception=True)
         data = input_serializer.validated_data
 
+        is_legacy_payload = "fee_head" in data
+        fee_heads = [data["fee_head"]] if is_legacy_payload else data["fee_heads"]
+        title_prefix = data.get("title", "").strip()
+        invoice_details = []
+        for fee_head in fee_heads:
+            title = data["title"] if is_legacy_payload else (
+                f"{title_prefix} - {fee_head.name}" if title_prefix else fee_head.name
+            )
+            if len(title) > 200:
+                raise ValidationError({"title": "Generated invoice titles cannot exceed 200 characters."})
+            amount = data["amount"] if is_legacy_payload else data.get("amount", fee_head.default_amount)
+            invoice_details.append((fee_head, title, amount))
+
         created = 0
         skipped = 0
         with transaction.atomic():
-            enrollments = (
-                Enrollment.objects.filter(classroom=data["classroom"])
-                .filter(Q(student__user__isnull=True) | Q(student__user__is_active=True))
-                .select_related("student")
-            )
-            for enrollment in enrollments:
-                _, was_created = FeeInvoice.objects.get_or_create(
-                    student=enrollment.student,
-                    fee_head=data["fee_head"],
-                    title=data["title"],
-                    defaults={
-                        "due_date": data["due_date"],
-                        "amount": data["amount"],
-                    },
+            for fee_head, title, amount in invoice_details:
+                students = Student.objects.filter(
+                    Q(user__isnull=True) | Q(user__is_active=True)
                 )
-                if was_created:
-                    created += 1
+                if data.get("classroom") is not None:
+                    students = students.filter(school_class=data["classroom"])
                 else:
-                    skipped += 1
+                    students = students.filter(school_class__isnull=False)
+                    if fee_head.classroom_id:
+                        students = students.filter(school_class_id=fee_head.classroom_id)
+
+                students = students.order_by("pk")
+                for student in students:
+                    _, was_created = FeeInvoice.objects.get_or_create(
+                        student=student,
+                        fee_head=fee_head,
+                        title=title,
+                        defaults={
+                            "due_date": data["due_date"],
+                            "amount": amount,
+                            "academic_session": data.get("academic_session", ""),
+                        },
+                    )
+                    if was_created:
+                        created += 1
+                    else:
+                        skipped += 1
         return Response({"created": created, "skipped": skipped})
+
+    @action(detail=True, methods=["post"], url_path="apply-discount")
+    def apply_discount(self, request, *args, **kwargs):
+        _ensure_teacher_write_allowed(request, resource_label="fee invoices")
+        with transaction.atomic():
+            invoice = self.get_object()
+            invoice = FeeInvoice.objects.select_for_update().get(pk=invoice.pk)
+            input_serializer = FeeInvoiceDiscountSerializer(
+                data=request.data,
+                context={"invoice": invoice},
+            )
+            input_serializer.is_valid(raise_exception=True)
+            invoice.discount = input_serializer.validated_data["discount"]
+            invoice.discount_reason = input_serializer.validated_data["discount_reason"]
+            invoice.discount_approved_by = input_serializer.validated_data["discount_approved_by"]
+            invoice.save(
+                update_fields=["discount", "discount_reason", "discount_approved_by"]
+            )
+            response_serializer = self.get_serializer(invoice)
+        return Response(response_serializer.data)
 
     def perform_create(self, serializer):
         _ensure_teacher_write_allowed(self.request, resource_label="fee invoices")
@@ -3669,6 +3721,112 @@ class FeeInvoiceViewSet(StandardModelViewSet):
 class FeePaymentViewSet(StandardModelViewSet):
     queryset = FeePayment.objects.select_related("invoice", "invoice__student", "received_by").all()
     serializer_class = FeePaymentSerializer
+
+    @action(detail=False, methods=["post"], url_path="bulk-collect")
+    def bulk_collect(self, request):
+        _ensure_teacher_write_allowed(request, resource_label="fee payments")
+        with transaction.atomic():
+            input_serializer = FeePaymentBulkCollectSerializer(data=request.data)
+            input_serializer.is_valid(raise_exception=True)
+            data = input_serializer.validated_data
+            student = data["student"]
+            items = data["items"]
+            invoice_ids = [item["invoice_id"].id for item in items]
+            locked_invoices = {
+                invoice.id: invoice
+                for invoice in FeeInvoice.objects.select_for_update()
+                .filter(id__in=invoice_ids)
+                .order_by("id")
+            }
+            receipt_no = data["reference_no"].strip() or (
+                f"RCP-{data['payment_date']:%Y%m%d}-{uuid.uuid4().hex[:6].upper()}"
+            )
+            total_discount = Decimal("0.00")
+            total_paid = Decimal("0.00")
+            payment_rows = []
+
+            for index, item in enumerate(items, start=1):
+                invoice_id = item["invoice_id"].id
+                invoice = locked_invoices.get(invoice_id)
+                if invoice is None:
+                    raise ValidationError({"items": f"Invoice {invoice_id} does not exist."})
+                if invoice.student_id != student.id:
+                    raise ValidationError(
+                        {"items": f"Invoice {invoice_id} does not belong to the selected student."}
+                    )
+                if invoice.status == FeeInvoice.STATUS_CANCELLED:
+                    raise ValidationError({"items": f"Invoice {invoice_id} is cancelled."})
+
+                discount = item.get("discount", invoice.discount)
+                discount_reason = item.get("discount_reason", invoice.discount_reason).strip()
+                discount_approved_by = item.get(
+                    "discount_approved_by",
+                    invoice.discount_approved_by,
+                ).strip()
+                if discount > invoice.amount:
+                    raise ValidationError(
+                        {"items": f"Item {index}: discount cannot exceed the invoice amount."}
+                    )
+                if discount > 0 and not discount_reason:
+                    raise ValidationError(
+                        {"items": f"Item {index}: a discount reason is required."}
+                    )
+
+                pay_amount = item["pay_amount"]
+                remaining_due = invoice.amount - discount - invoice.paid_amount
+                if pay_amount > remaining_due:
+                    raise ValidationError(
+                        {"items": f"Item {index}: payment exceeds the remaining due amount."}
+                    )
+
+                invoice.discount = discount
+                invoice.discount_reason = discount_reason
+                invoice.discount_approved_by = discount_approved_by
+                invoice.paid_amount += pay_amount
+                invoice.save(
+                    update_fields=[
+                        "discount",
+                        "discount_reason",
+                        "discount_approved_by",
+                        "paid_amount",
+                    ]
+                )
+                payment = FeePayment.objects.create(
+                    invoice=invoice,
+                    amount=pay_amount,
+                    payment_method=data["payment_method"],
+                    payment_date=data["payment_date"],
+                    reference_no=receipt_no,
+                    note=data["note"],
+                    received_by=request.user,
+                )
+                total_discount += discount
+                total_paid += pay_amount
+                payment_rows.append(
+                    {
+                        "payment_id": payment.id,
+                        "invoice_id": invoice.id,
+                        "invoice_no": invoice.invoice_no,
+                        "title": invoice.title,
+                        "pay_amount": str(pay_amount),
+                        "discount": str(discount),
+                        "discount_reason": discount_reason,
+                        "discount_approved_by": discount_approved_by,
+                        "remaining_due": str(max(Decimal("0.00"), invoice.amount - discount - invoice.paid_amount)),
+                    }
+                )
+
+        return Response(
+            {
+                "receipt_no": receipt_no,
+                "student_name": f"{student.first_name} {student.last_name}".strip(),
+                "payment_date": data["payment_date"],
+                "payment_method": data["payment_method"],
+                "total_discount": str(total_discount),
+                "total_paid": str(total_paid),
+                "payments": payment_rows,
+            }
+        )
 
     def perform_create(self, serializer):
         _ensure_teacher_write_allowed(self.request, resource_label="fee payments")

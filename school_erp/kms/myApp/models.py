@@ -1849,6 +1849,15 @@ class FinanceTransaction(TimeStampedModel):
 
 
 class FeeHead(models.Model):
+    FREQUENCY_YEARLY = "YEARLY"
+    FREQUENCY_MONTHLY = "MONTHLY"
+    FREQUENCY_ONE_TIME = "ONE_TIME"
+    FREQUENCY_CHOICES = [
+        (FREQUENCY_YEARLY, "Yearly / Session"),
+        (FREQUENCY_MONTHLY, "Monthly"),
+        (FREQUENCY_ONE_TIME, "One-time / Event"),
+    ]
+
     name = models.CharField(max_length=160)
     default_amount = models.DecimalField(
         max_digits=10,
@@ -1856,12 +1865,13 @@ class FeeHead(models.Model):
         validators=[MinValueValidator(Decimal("0.00"))],
     )
     classroom = models.ForeignKey(
-        Classroom,
+        SchoolClass,
         on_delete=models.PROTECT,
         null=True,
         blank=True,
         related_name="fee_heads",
     )
+    frequency = models.CharField(max_length=20, choices=FREQUENCY_CHOICES, default=FREQUENCY_MONTHLY)
     is_recurring = models.BooleanField(default=True)
     is_active = models.BooleanField(default=True)
 
@@ -1906,6 +1916,9 @@ class FeeInvoice(models.Model):
         default=Decimal("0.00"),
         validators=[MinValueValidator(Decimal("0.00"))],
     )
+    discount_reason = models.CharField(max_length=255, blank=True, default="")
+    discount_approved_by = models.CharField(max_length=150, blank=True, default="")
+    academic_session = models.CharField(max_length=50, blank=True, default="")
     paid_amount = models.DecimalField(
         max_digits=10,
         decimal_places=2,
@@ -1938,6 +1951,8 @@ class FeeInvoice(models.Model):
         super().clean()
         if Decimal(str(self.discount)) > Decimal(str(self.amount)):
             raise ValidationError({"discount": "Discount cannot exceed the invoice amount."})
+        if Decimal(str(self.discount)) > 0 and not (self.discount_reason or "").strip():
+            raise ValidationError({"discount_reason": "A reason is required when applying a discount."})
 
     def save(self, *args, **kwargs):
         paid_amount = Decimal(str(self.paid_amount))

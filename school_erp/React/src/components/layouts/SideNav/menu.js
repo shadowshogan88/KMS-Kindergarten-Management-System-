@@ -254,14 +254,20 @@ export const menuItemsData = [{
       href: '/portal/staff-attendance-main'
     }]
   }, {
-    key: 'Accounts',
-    label: 'Accounts',
+    key: 'StudentAccounts',
+    label: 'Student Accounts',
+    icon: LuSquareUserRound,
     href: '#',
     children: [{
       key: 'Fee Management',
       label: 'Fee Management',
       href: '/portal/accounts/fees'
-    }, {
+    }]
+  }, {
+    key: 'Accounts',
+    label: 'Accounts',
+    href: '#',
+    children: [{
       key: 'Financial Reports',
       label: 'Financial Reports',
       href: '/portal/accounts/reports'
